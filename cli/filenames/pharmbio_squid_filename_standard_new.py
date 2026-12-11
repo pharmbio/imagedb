@@ -116,7 +116,7 @@ CHANNEL_MAP = {
         "Fluorescence_730_nm_cyc02",
     }): 47,
 
-    # CP-plus-chikv-v3 (2 cycles, no 730 in cycle 1)
+    # CP-plus-chikv-v3 (2 cycles, no 730 in cycle 1); same names as v4 (map 49)
     frozenset({
         "Fluorescence_405_nm_cyc01",
         "Fluorescence_488_nm_cyc01",

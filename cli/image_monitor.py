@@ -44,6 +44,12 @@ def _touch_liveness():
 
 
 def addImageToImagedb(img: Image):
+    """
+    Insert the image (and its plate acquisition) into the db and queue it for S3 upload.
+    Precondition: the caller has checked file_utils.is_image_ready(), so only completely
+    written images reach the images table and the upload_to_s3 queue. process_image() is
+    the only caller. Thumbs are made separately by ensure_thumb().
+    """
 
     # check if image exists if so exit, exiting before creating plate_acq means that you can delete plate_acq from db and just keep files
     if img.exists_in_db():
@@ -61,46 +67,59 @@ def addImageToImagedb(img: Image):
         # conflict → someone else beat us to it; skip upload & thumb
         return
 
-    # Insert into upload_to_s3 table
+    # Insert into upload_to_s3 table (only reached for images that passed is_image_ready)
     if img.is_upload_to_s3():
         Database.get_instance().insert_into_upload_table(img, plate_acq_id, img_id)
 
-    # create thumb image
+
+def wants_thumb(img: Image) -> bool:
+    """False for microscope thumbnails and images the parser says should not get a thumb."""
+    return not img.is_thumbnail() and img.is_make_thumb()
+
+
+def thumb_missing(img: Image) -> bool:
+    """True if the image should have a thumb and its .png doesn't exist yet."""
+    if not wants_thumb(img):
+        return False
     thumb_path = img.make_thumb_path(imgdb_settings.IMAGES_THUMB_FOLDER)
-    logging.debug(thumb_path)
+    # makeThumb writes <name>.png, so check that (thumb_path still has the image extension)
+    return not Path(thumb_path).with_suffix(".png").is_file()
 
-    # Only create thumb if not exists already and not skip_thumb is specified and set to True
-    # make inside try-catch so a corrupted image doesn't stop it all
-    # also try 3 times with some sleep in between to allow for images that are not
-    # completely uploaded
-    if img.is_make_thumb() and not os.path.exists(thumb_path):
 
-        #logging.debug(f'makethumb: {thumb_path}')
-        attempts = 0
-        while attempts < 3:
-            try:
-                image_tools.makeThumb(img.get_path(), thumb_path, False)
-                break
-            except FileNotFoundError:
-                # image deleted after it was queued, no point in retrying
-                logging.warning("image deleted before thumb could be made, skipping: " + str(img.get_path()))
-                break
-            except Exception as e:
-                logging.error("Exception making thumb image: %s", e)
-                logging.error("image: " + str(img.get_path()))
-                logging.error("thumb_path: " + str(thumb_path))
-                logging.error(f'will retry x times in x seconds, attempt {attempts}')
-                logging.error("After that Continuing since we don't want to break on a single bad image")
-                attempts += 1
-                time.sleep(10)
+def ensure_thumb(img: Image):
+    """
+    Make the thumb if the image should have one and its .png doesn't exist yet.
 
-def process_image(img_path: str):
+    process_image() calls it for new images and for images already in the db whose thumb
+    is missing (e.g. a failed thumb write), so those get one the next time the image is
+    processed (after the processed dict is cleared or a restart). Only unfinished/recent
+    acquisitions are scanned, finished ones are skipped.
+    One attempt only: images that are not completely written never get here, so a failure
+    means a really broken file (the old 3 x 10 s retry blocked a worker for 30 s per image).
+    """
+    if not thumb_missing(img):
+        return
+
+    thumb_path = img.make_thumb_path(imgdb_settings.IMAGES_THUMB_FOLDER)
+
+    logging.debug(f"make thumb: {thumb_path}")
+    try:
+        image_tools.makeThumb(img.get_path(), thumb_path, False)
+    except FileNotFoundError:
+        # image deleted after it was queued
+        logging.warning("image deleted before thumb could be made, skipping: " + str(img.get_path()))
+    except Exception as e:
+        logging.error(f"Exception making thumb image (not retried): {e} image: {img.get_path()} thumb_path: {thumb_path}")
+
+
+def process_image(img_path: str) -> bool:
+    """Returns False if the image was skipped because it is not completely written yet."""
     # image can have been deleted after the dir was scanned (e.g. trash images removed by user)
     if not os.path.exists(img_path):
         logging.warning(f"image deleted after dir scan, skipping: {img_path}")
-        return
+        return True
 
-    # parse meta
+    # parse meta (from the path only, the image file itself is not read)
     img_meta = filenames.filename_parser.parse_path_and_file(img_path)
      # img meta should never be None
     if img_meta is None:
@@ -108,12 +127,34 @@ def process_image(img_path: str):
 
     img = Image.from_meta(img_meta)
 
-    # Skip thumbnails but add images
-    if not img.is_thumbnail():
+    # thumbnails written by the microscope are not imported (is_thumbnail, not wants_thumb:
+    # images with make_thumb=False are still imported)
+    if img.is_thumbnail():
+        processed[img.get_path()] = time.time()
+        return True
+
+    # Cheap checks first: an image already in the db with its thumb needs nothing, so don't
+    # open it. is_image_ready reads the file over NFS, and after a restart every image of
+    # every unfinished acquisition comes through here again (~100k per large plate).
+    in_db = img.exists_in_db()
+    if in_db and not thumb_missing(img):
+        processed[img.get_path()] = time.time()
+        return True
+
+    # image visible but not completely written yet (e.g. Nikon over SMB): skip it WITHOUT
+    # marking it processed, so the next poll looks at it again
+    if not file_utils.is_image_ready(img_path):
+        logging.debug(f"image not completely written yet, retry next poll: {img_path}")
+        return False
+
+    # add new images (db insert + S3 queue), then make sure the thumb exists
+    if not in_db:
         addImageToImagedb(img)
+    ensure_thumb(img)
 
     # mark processed
     processed[img.get_path()] = time.time()
+    return True
 
 
 def add_plate_to_db(images: List[str]):
@@ -131,10 +172,12 @@ def add_plate_to_db(images: List[str]):
 
         # process results as they come in
         done_count = 0
+        not_ready = 0
         for fut in as_completed(futures):
             done_count += 1
             try:
-                fut.result()
+                if fut.result() is False:
+                    not_ready += 1
             except Exception:
                 # cancel remaining tasks
                 for other in futures:
@@ -146,6 +189,8 @@ def add_plate_to_db(images: List[str]):
             if done_count % 100 == 0 or done_count == total:
                 logging.info(f"images processed (including thumbs): {done_count}/{total}")
 
+    if not_ready:
+        logging.info(f"{not_ready}/{total} images not completely written yet, will retry next poll")
     logging.info("done add_plate_metadata to db")
 
 def update_finished_plate_acquisitions(cutoff_time):
@@ -232,14 +277,19 @@ blacklist: List[str] = [
 processed: Dict[str, float] = {}
 
 
-def polling_loop(poll_dirs_margin_days, latest_file_change_margin, sleep_time, proj_root_dirs, exhaustive_initial_poll, continuous_polling):
+def init_db_pool():
+    """Connection pool from the settings; used by both the polling loop and --rebuild-thumbs."""
     Database.get_instance().initialize_connection_pool(
-                user=imgdb_settings.DB_USER,
-                password=imgdb_settings.DB_PASS,
-                host=imgdb_settings.DB_HOSTNAME,
-                port=imgdb_settings.DB_PORT,
-                database=imgdb_settings.DB_NAME
+        user=imgdb_settings.DB_USER,
+        password=imgdb_settings.DB_PASS,
+        host=imgdb_settings.DB_HOSTNAME,
+        port=imgdb_settings.DB_PORT,
+        database=imgdb_settings.DB_NAME
     )
+
+
+def polling_loop(poll_dirs_margin_days, latest_file_change_margin, sleep_time, proj_root_dirs, exhaustive_initial_poll, continuous_polling):
+    init_db_pool()
 
     global processed, blacklist
 
@@ -374,26 +424,57 @@ def polling_loop(poll_dirs_margin_days, latest_file_change_margin, sleep_time, p
         if continuous_polling != True:
             break
 
-def rebuild_thumbs(plate_dir: str):
-    logging.info("start make_thumbs: " + str(plate_dir))
+def _rebuild_thumb(img_path: str, overwrite: bool) -> bool:
+    """
+    Make the thumb for one image. Returns True if a thumb was written.
+    Unlike ensure_thumb(), errors are raised so rebuild_thumbs() can count them.
+    """
+    img_meta = filenames.filename_parser.parse_path_and_file(img_path)
+    img = Image.from_meta(img_meta)
+
+    if not wants_thumb(img):
+        return False
+    if not overwrite and not thumb_missing(img):
+        return False
+
+    thumb_path = img.make_thumb_path(imgdb_settings.IMAGES_THUMB_FOLDER)
+    logging.debug(f"Make thumb: {thumb_path}")
+    image_tools.makeThumb(img.get_path(), thumb_path, overwrite)
+    return True
+
+
+def rebuild_thumbs(plate_dir: str, overwrite: bool = False):
+    """
+    (Re)create thumbs for all images in plate_dir. Does not touch the images or
+    plate_acquisition tables. Errors on single images are logged and skipped.
+    """
+    logging.info(f"start rebuild_thumbs: {plate_dir} (overwrite={overwrite})")
     images = sorted(file_utils.get_all_image_files(plate_dir))
-    for idx, img_path in enumerate(images):
+    total = len(images)
+    made = 0
+    failed = 0
 
-        img_meta = filenames.filename_parser.parse_path_and_file(img_path)
-        img = Image.from_meta(img_meta)
+    max_workers = int(getattr(imgdb_settings, 'THREADPOOL_WORKERS', 5))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_rebuild_thumb, p, overwrite): p for p in images}
+        for i, fut in enumerate(as_completed(futures), 1):
+            try:
+                if fut.result():
+                    made += 1
+            except ChannelMapUnavailable:
+                # nothing can succeed without the db: drop the queued tasks so the
+                # with-block doesn't wait for all of them (only running ones finish)
+                for other in futures:
+                    other.cancel()
+                raise
+            except Exception:
+                failed += 1
+                logging.exception(f"Failed making thumb for: {futures[fut]}")
+            if i % 500 == 0:
+                logging.info(f"rebuild_thumbs progress {plate_dir}: {i}/{total}")
 
-        # Skip thumbnails
-        if not img.is_thumbnail():
-            thumb_path = Path(img.make_thumb_path(imgdb_settings.IMAGES_THUMB_FOLDER))
-
-            # always use .png for the existence check
-            thumb_path = thumb_path.with_suffix(".png")
-
-            thumb_path.parent.mkdir(parents=True, exist_ok=True)
-
-            if not thumb_path.is_file():
-                logging.info(f"Make thumb: {thumb_path}")
-                image_tools.makeThumb(img.get_path(), str(thumb_path), False)
+    logging.info(f"done rebuild_thumbs: {plate_dir} images={total} made={made} failed={failed}")
+    return failed
 
 
 def main():
@@ -427,10 +508,24 @@ def main():
                         default=imgdb_settings.LATEST_FILE_CHANGE_MARGIN)
     # parser.add_argument('-ll', '--log-level', help='Description for xxx argument',
     #                    default=imgdb_settings.LOG_LEVEL)
+    parser.add_argument('--rebuild-thumbs', nargs='+', metavar='PLATE_ACQ_DIR',
+                        help='Only (re)build thumbs for these plate acquisition dirs, then exit (no polling, no db inserts)')
+    parser.add_argument('--overwrite-thumbs', action='store_true',
+                        help='With --rebuild-thumbs: overwrite existing thumbs instead of only making missing ones')
 
     args = parser.parse_args()
 
     logging.debug(args)
+
+    if args.rebuild_thumbs:
+        # filename parser reads channel_map from db, so a pool is still needed
+        init_db_pool()
+        failed = 0
+        for plate_dir in args.rebuild_thumbs:
+            failed += rebuild_thumbs(plate_dir, overwrite=args.overwrite_thumbs)
+        if failed:
+            raise SystemExit(f"rebuild_thumbs: {failed} images failed, see log")
+        return
 
     # Normalize CLI / settings types here before passing into the loop
     def _as_int(val, default):

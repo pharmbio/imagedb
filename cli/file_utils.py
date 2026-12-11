@@ -1,5 +1,6 @@
 import os
 import logging
+import struct
 import time
 from pathlib import Path
 from typing import Dict, List, Set
@@ -205,6 +206,97 @@ def get_all_image_files(dir):
             image_files.append(absolute_file)
 
     return image_files
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"   # length 0, type, CRC
+
+
+def is_image_ready(path: str) -> bool:
+    """
+    False if an image (TIFF, PNG, JPEG, BMP) is visible but not completely written yet.
+
+    Seen with the Nikon (writes over SMB): the pixel data arrives first (2,097,160 B for a
+    1024x1024 uint16 image) and the TIFF directory + OME-XML later, within minutes. A file
+    that still isn't complete 10 min after the acquisition's last image is broken.
+    Such a file can't be decoded, so it must not be imported yet.
+
+    open() + fstat() gets fresh attributes from the NFS server (close-to-open consistency),
+    so the mount's attribute cache (actimeo=30) doesn't make a finished file look unfinished
+    and no waiting is needed.
+
+    PNG: starts with the PNG signature and ends with the IEND chunk (always the last 12 bytes).
+    JPEG: starts with the SOI marker FF D8 and ends with the EOI marker FF D9.
+    BMP: starts with "BM" and the file is at least as long as the size in its header
+    (a header that isn't written yet reads as 0). BMP has no end marker and zero bytes are
+    valid pixels, so a full-size file with its header written but pixels still zero passes.
+    Other extensions are always ready.
+    """
+    lower = path.lower()
+    if lower.endswith((".tif", ".tiff")):
+        kind = "tiff"
+    elif lower.endswith(".png"):
+        kind = "png"
+    elif lower.endswith((".jpg", ".jpeg")):
+        kind = "jpeg"
+    elif lower.endswith(".bmp"):
+        kind = "bmp"
+    else:
+        return True
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if kind == "png":
+                if size < len(_PNG_SIGNATURE) + len(_PNG_IEND):
+                    return False
+                if f.read(len(_PNG_SIGNATURE)) != _PNG_SIGNATURE:
+                    return False
+                f.seek(size - len(_PNG_IEND))
+                return f.read(len(_PNG_IEND)) == _PNG_IEND
+
+            if kind == "jpeg":
+                if size < 4 or f.read(2) != b"\xff\xd8":
+                    return False
+                f.seek(size - 2)
+                return f.read(2) == b"\xff\xd9"
+
+            if kind == "bmp":
+                head = f.read(6)
+                if len(head) < 6 or head[:2] != b"BM":
+                    return False
+                declared = struct.unpack("<I", head[2:6])[0]
+                return 26 <= declared <= size   # 26 = smallest valid BMP header
+
+            head = f.read(16)
+            if len(head) < 8 or head[:2] not in (b"II", b"MM"):
+                return False
+            endian = "<" if head[:2] == b"II" else ">"
+            magic = struct.unpack(endian + "H", head[2:4])[0]
+            if magic == 42:                         # classic TIFF
+                ifd = struct.unpack(endian + "I", head[4:8])[0]
+                count_fmt, count_size, entry_size = "H", 2, 12
+            elif magic == 43 and len(head) >= 16:   # BigTIFF
+                ifd = struct.unpack(endian + "Q", head[8:16])[0]
+                count_fmt, count_size, entry_size = "Q", 8, 20
+            else:
+                return False
+            # first directory (IFD) not written yet
+            if ifd < 8 or ifd + count_size > size:
+                return False
+            f.seek(ifd)
+            raw = f.read(count_size)
+            if len(raw) < count_size:
+                return False
+            n_entries = struct.unpack(endian + count_fmt, raw)[0]
+            # a real TIFF never has an empty first directory; 0 means the bytes there are
+            # still zeros (file pre-allocated to its final size, directory not written yet)
+            if n_entries == 0:
+                return False
+            # whole first directory present
+            return ifd + count_size + n_entries * entry_size <= size
+    except OSError:
+        # deleted, permission problem etc.: the caller decides (process_image checks existence)
+        return False
+
 
 def make_thumb_path(image, thumbdir):
     # need to strip / otherwise path can not be joined
