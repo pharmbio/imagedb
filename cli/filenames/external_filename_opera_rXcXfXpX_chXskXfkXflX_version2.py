@@ -68,9 +68,21 @@ def parse_path_and_file(path):
     if extension not in valid_extensions:
       return None
 
-    # file creation timestamp
-    c_time = os.path.getctime(path)
-    date_create = datetime.datetime.fromtimestamp(c_time)
+    # imaging date from the plate name (YYMMDD_..., e.g. 250619_PHH_exp_6_...),
+    # which matches the <Date> in the measurement xml. The file ctime is when the
+    # files were copied to the share, often months later. Fall back to it only
+    # when the plate name does not start with a valid date.
+    date_create = None
+    date_match = re.match(r'([0-9]{2})([0-9]{2})([0-9]{2})_', plate)
+    if date_match:
+      try:
+        date_create = datetime.date(2000 + int(date_match.group(1)),
+                                    int(date_match.group(2)),
+                                    int(date_match.group(3)))
+      except ValueError:
+        date_create = None
+    if date_create is None:
+      date_create = datetime.datetime.fromtimestamp(os.path.getctime(path))
 
     # logging
     logging.debug("well" + well)
@@ -98,7 +110,9 @@ def parse_path_and_file(path):
       'guid': 'no-guid',
       'extension': extension,
       'timepoint': 1,
-      'channel_map_id': 6,
+      # mini3D Opera Phenix CP (Hoechst, 512 Nucleic acid, Brightfield,
+      # Fluor 488, Fluor 568, 641 Mito); same map as acq 8343 was given
+      'channel_map_id': 33,
       'microscope': "Opera",
       'parser': os.path.basename(__file__)
     }

@@ -13,14 +13,15 @@ import datetime
 
 __pattern_path_and_file = re.compile(
     r'^'
-    r'.*/nikon/'             # any until /nikon/
-    r'(.*?)/'                # project (1)
-    r'(.*?)/'                # plate (2)
-    r'(?:([0-9]{4})([0-9]{2})([0-9]{2})_[0-9]{6}_[0-9]{3}/)?'  # Optional date folder: YYYYMMDD_HHMMSS_mmm (3,4,5)
-    r'(?:([0-9]+x)[^/]*/)?'  # Optional magnification subdir (6), e.g. 20x/, 4x/, 20x_processed/
-    r'Well-([A-Z])([0-9]+)'  # well (7,8)
-    r'(?:-z([0-9]+))?'       # optional z (9), e.g. Well-E19-z7-CONC.ome.tiff or Well-P07-SYTO.ome.tiff
-    r'-(.*)\.ome(.*(\..*))'  # channel (10), extension (11,12)
+    r'.*/nikon/'                         # any until /nikon/
+    r'(?P<project>.*?)/'
+    r'(?P<plate>.*?)/'
+    r'(?:(?P<year>[0-9]{4})(?P<month>[0-9]{2})(?P<day>[0-9]{2})_[0-9]{6}_[0-9]{3}/)?'  # optional date folder YYYYMMDD_HHMMSS_mmm
+    r'(?:(?P<mag>[0-9]+x)[^/]*/)?'       # optional magnification subdir, e.g. 20x/, 4x/, 20x_processed/
+    r'Well-(?P<row>[A-Z])(?P<col>[0-9]+)'
+    r'(?:-s(?P<site>[0-9]+))?'           # optional site, e.g. Well-C09-s0-z0-CONC.ome.tiff
+    r'(?:-z(?P<z>[0-9]+))?'              # optional z, e.g. Well-E19-z7-CONC.ome.tiff or Well-P07-SYTO.ome.tiff
+    r'-(?P<channel>.*)\.ome(?P<ext>.*(\..*))'
     ,
     re.IGNORECASE
 )
@@ -38,29 +39,26 @@ def parse_path_and_file(path):
 
   logging.debug(f'match: {match.groups() }')
 
-  row = match.group(7)
-  col = int(match.group(8))
+  row = match.group('row')
+  col = int(match.group('col'))
   well = f'{row}{col:02d}'
 
-  # z is optional in some filename variants
-  if match.group(9):
-      z = int(match.group(9))
-  else:
-      z = 0
-  site = 0
+  # z and site are optional in some filename variants
+  z = int(match.group('z')) if match.group('z') else 0
+  site = int(match.group('site')) if match.group('site') else 0
 
-  channel_name = match.group(10)
+  channel_name = match.group('channel')
   channels = ['MITO', 'PHAandWGA', 'HOECHST', 'SYTO', 'CONC']
   channel_pos = channels.index(channel_name) + 1
 
-  # Optional magnification captured from the path (group 6), e.g. "20x"
-  magnification = match.group(6) if match.group(6) else 'x'
+  # Optional magnification captured from the path, e.g. "20x"
+  magnification = match.group('mag') if match.group('mag') else 'x'
 
-  # Parse date from date folder (groups 3–5) if present, otherwise fall back to file creation time
-  if match.group(3) and match.group(4) and match.group(5):
-      year = int(match.group(3))
-      month = int(match.group(4))
-      day = int(match.group(5))
+  # Parse date from date folder if present, otherwise fall back to file creation time
+  if match.group('year'):
+      year = int(match.group('year'))
+      month = int(match.group('month'))
+      day = int(match.group('day'))
   else:
       c_time = os.path.getctime(path)
       date_create = datetime.datetime.fromtimestamp(c_time)
@@ -70,10 +68,10 @@ def parse_path_and_file(path):
 
   # Plate acquisition name: if a date folder exists, use plate + "_" + <actual date-folder> +
   # optional "_" + magnification subdir. Otherwise, fall back to the full path (legacy behaviour).
-  plate = match.group(2)
-  if match.group(3):
+  plate = match.group('plate')
+  if match.group('year'):
       magnification_dir = ''
-      if match.group(6):
+      if match.group('mag'):
           magnification_dir = os.path.basename(os.path.dirname(path))
 
       # Actual date folder name between plate and magnification/filename
@@ -95,7 +93,7 @@ def parse_path_and_file(path):
       'date_year': year,
       'date_month': month,
       'date_day_of_month': day,
-      'project': match.group(1),
+      'project': match.group('project'),
       'magnification': magnification,
       'plate': plate,
       'plate_acq_name': plate_acq_name,
@@ -105,7 +103,7 @@ def parse_path_and_file(path):
       'channel': channel_pos,
       'is_thumbnail': False,
       'guid': None,
-      'extension': match.group(11),
+      'extension': match.group('ext'),
       'timepoint': 1,
       'channel_map_id': 25,
       'microscope': "nikon",
@@ -162,6 +160,10 @@ if __name__ == '__main__':
 
     retval = parse_path_and_file(
         "/share/mikro2/nikon/benchmark3D/PB100175/20261112_125724_376/20x/Well-C02-z2-MITO.ome.tiff")
+    print("retval = " + str(retval))
+
+    retval = parse_path_and_file(
+        "/share/mikro2/nikon/Organoids_LMG/Corning3830/Stained/20261209_154016_205/10x/Well-C09-s2-z13-PHAandWGA.ome.tiff")
     print("retval = " + str(retval))
 
 
