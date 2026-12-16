@@ -185,9 +185,10 @@ def add_plate_to_db(images: List[str]):
                 # re-raise so your outer loop blacklists the folder
                 raise
 
-            # log progress every 100
+            # log progress every 100, and keep the liveness file fresh during long plate dirs
             if done_count % 100 == 0 or done_count == total:
                 logging.info(f"images processed (including thumbs): {done_count}/{total}")
+                _touch_liveness()
 
     if not_ready:
         logging.info(f"{not_ready}/{total} images not completely written yet, will retry next poll")
@@ -290,6 +291,10 @@ def init_db_pool():
 
 def polling_loop(poll_dirs_margin_days, latest_file_change_margin, sleep_time, proj_root_dirs, exhaustive_initial_poll, continuous_polling):
     init_db_pool()
+
+    # write the liveness file before the first plate dir: a large first dir (e.g. 14k
+    # Nikon images, ~8 min) otherwise leaves it missing and the k8s probe kills the pod
+    _touch_liveness()
 
     global processed, blacklist
 
